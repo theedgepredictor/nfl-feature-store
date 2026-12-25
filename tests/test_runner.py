@@ -1,4 +1,5 @@
 """Offline tests for the runner: which season is written, and what stops a save."""
+import datetime
 import os
 import tempfile
 import unittest
@@ -14,11 +15,17 @@ GAMES = 'event/regular_season_game'
 FANTASY = 'player/fantasy'
 
 
+def days_ago(days):
+    today = pd.Timestamp.now(tz='America/New_York').tz_localize(None).normalize()
+    return (today - pd.Timedelta(days=days)).strftime('%Y-%m-%d')
+
+
 def schedule(season=2026, **overrides):
     """One finished game with a line, one finished without a line, one upcoming."""
     df = pd.DataFrame({
         'season': season,
         'week': [1, 1, 2],
+        'gameday': days_ago(10),
         'home_team': ['KC', 'BUF', 'SF'],
         'away_team': ['DEN', 'NYJ', 'SEA'],
         'home_score': [20.0, 17.0, None],
@@ -39,6 +46,7 @@ def games(season):
         'actual_away_score': [10.0, None],
         'home_avg_points_offense': [21.0, 22.0],
         'away_avg_points_defense': [18.0, 19.0],
+        'home_net_rank': [1.0, 2.0],
     })
 
 
@@ -57,7 +65,7 @@ class RunnerTest(unittest.TestCase):
         metas = [dict(meta, obj=self.builder(meta['name'])) for meta in runner.FEATURE_STORE_METAS]
         for target, value in [
             ('FEATURE_STORE_METAS', metas),
-            ('find_year_for_season', lambda: 2026),
+            ('find_year_for_season', mock.Mock(return_value=2026, __wrapped__=runner.find_year_for_season)),
             ('get_schedules', lambda seasons, season_type: self.schedule),
         ]:
             patcher = mock.patch.object(runner, target, value)
@@ -110,6 +118,64 @@ class RunnerTest(unittest.TestCase):
         self.schedule = schedule(home_score=None, away_score=None)
         runner.main(self.root)
         self.assertEqual((self.files(), self.loads), (['2025.parquet'] * 2, []))
+
+    def test_spring_change_of_season(self):
+        rollover = [runner.find_year_for_season.__wrapped__(datetime.datetime(2027, m, d)) for m, d in [(4, 30), (5, 1)]]
+        self.assertEqual(rollover, [2026, 2027])
+        self.seed()
+        runner.main(self.root)
+        self.schedule = schedule(2027, home_score=None, away_score=None)
+        with mock.patch.object(runner, 'find_year_for_season', lambda: 2027):
+            runner.main(self.root)
+        self.assertEqual(self.files(), ['2025.parquet'] * 2 + ['2026.parquet'] * 2)
+
+    def test_empty_projection_fetch_keeps_the_old_file(self):
+        self.seed()
+        self.built[FANTASY] = lambda s: fantasy(s).iloc[:0] if s == 2026 else fantasy(s)
+        self.assert_stops(FANTASY, 'no rows for finished weeks')
+
+    def test_failed_fantasy_check_writes_no_store(self):
+        self.seed()
+        self.built[FANTASY] = lambda s: fantasy(s).assign(espn_id=[1, 1])
+        self.assert_stops(GAMES, 'repeated')
+
+    def test_blank_text_key(self):
+        self.seed()
+        self.built[GAMES] = lambda s: games(s).assign(home_team=[' ', 'SF'])
+        self.assert_stops(GAMES, 'blank')
+
+    def test_blank_rank(self):
+        self.seed()
+        self.built[GAMES] = lambda s: games(s).assign(home_net_rank=[None if s == 2026 else 1.0, 2.0])
+        self.assert_stops(GAMES, 'home_net_rank')
+
+    def test_sparse_feature_may_be_blank_in_some_games_but_not_all(self):
+        self.seed()
+        sparse = lambda s: games(s).assign(home_avg_offensive_penalty=[None, 1.0])
+        sparse(2025).to_parquet(self.path(GAMES, 2025))
+        self.built[GAMES] = sparse
+        self.assert_stops(GAMES, 'home_avg_offensive_penalty')
+
+    def test_fresh_game_waiting_for_stats_is_saved_and_listed(self):
+        self.seed()
+        self.schedule = schedule(gameday=days_ago(2))
+        self.built[GAMES] = lambda s: games(s).assign(home_avg_points_offense=[None, 22.0], home_net_rank=[None, 2.0])
+        with mock.patch('builtins.print') as printed:
+            runner.main(self.root)
+        self.assertIn('Waiting for stats: week 1 DEN at KC', ' '.join(str(c) for c in printed.call_args_list))
+        self.assertTrue(os.path.exists(self.path(GAMES, 2026)))
+
+    def test_three_day_old_game_with_blanks_stops(self):
+        self.seed()
+        self.schedule = schedule(gameday=days_ago(3))
+        self.built[GAMES] = lambda s: games(s).assign(home_avg_points_offense=[None, 22.0])
+        self.assert_stops(GAMES, 'home_avg_points_offense')
+
+    def test_fresh_game_with_a_wrong_score_still_stops(self):
+        self.seed()
+        self.schedule = schedule(gameday=days_ago(0))
+        self.built[GAMES] = lambda s: games(s).assign(actual_home_score=[21.0, None])
+        self.assert_stops(GAMES, 'wrong score')
 
     def test_repeated_key(self):
         self.seed()
