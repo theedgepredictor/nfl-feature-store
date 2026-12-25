@@ -1,4 +1,5 @@
 import os
+import tempfile
 
 from nfl_data_loader.api.sources.events.games.games import get_schedules
 from nfl_data_loader.utils.utils import find_year_for_season, get_dataframe, put_dataframe
@@ -50,6 +51,8 @@ def main(root_path='./data/feature_store'):
         print(f"No finished {season} games yet; nothing written")
         return
 
+    # Check every store before writing any, so a failed run changes nothing.
+    checked = {}
     for meta in FEATURE_STORE_METAS:
         name = meta['name']
         print(f"Running Feature Store: {name} for {season} (loads: {season - 1}-{season})")
@@ -57,7 +60,14 @@ def main(root_path='./data/feature_store'):
         fs_df = fs_df[fs_df.season == season].copy()
         meta['check'](fs_df, references[name], schedule)
         print(f"Adds: {round(fs_df.memory_usage(deep=True).sum() / (1024 ** 2), 2)} MB to the Feature Store")
-        put_dataframe(fs_df, f"{root_path}/{name}/{season}.parquet")
+        checked[name] = fs_df
+
+    # Write beside the old files first, so an interrupted write cannot damage them.
+    with tempfile.TemporaryDirectory(dir=root_path) as tmp:
+        for name, fs_df in checked.items():
+            put_dataframe(fs_df, f"{tmp}/{name}/{season}.parquet")
+        for name in checked:
+            os.replace(f"{tmp}/{name}/{season}.parquet", f"{root_path}/{name}/{season}.parquet")
 
 if __name__ == '__main__':
     main()
