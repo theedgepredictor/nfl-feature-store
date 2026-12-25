@@ -15,6 +15,11 @@ def make_fantasy_feature_store(load_seasons):
     #inference_df = game_player_df[game_player_df.player_id.isnull()].copy()
     #latest_off_player_df = off_player_df[off_player_df].sort_values(['player_id', 'season', 'week']).drop_duplicates(['player_id'], keep='last')
 
+    # A merge that adds or drops rows is a broken run. Checked per season.
+    expected = pfc.db['projections'].season.value_counts().to_dict()
+    if pfc.df.season.value_counts().to_dict() != expected:
+        raise ValueError(f'fantasy rows do not match projection rows: {expected}')
+
     return pfc.df
 
 if __name__ == '__main__':
