@@ -1,101 +1,50 @@
 # nfl-feature-store
 
-****
-
 [![Feature Store Data trigger](https://github.com/theedgepredictor/nfl-feature-store/actions/workflows/feature_store_data_trigger.yaml/badge.svg)](https://github.com/theedgepredictor/nfl-feature-store/actions/workflows/feature_store_data_trigger.yaml)
 
-## ETL Process for generating NFL Feature Stores for downstream ML models
+ETL that builds NFL feature stores (parquet) for downstream models.
 
-****
+## Data
 
+Sources are fetched through [nfl-data-loader](https://github.com/theedgepredictor/nfl-data-loader), pinned by commit in `requirements.txt`.
 
-## Event Based Feature Stores
+| Path under `data/` | One row per | Seasons | Written by the runner |
+| --- | --- | --- | --- |
+| `feature_store/event/regular_season_game/<season>.parquet` | regular season game | 2002-2025 | yes, current season |
+| `feature_store/player/fantasy/<season>.parquet` | player and week | 2019-2025 | yes, current season |
+| `feature_store/player/off/regular_season_game/<season>.parquet` | offensive player and week | 2002-2025 | no |
+| `pump/player/game/<season>.parquet` | player and game stats | 2002-2024 | no |
 
-**Regular Season Game**
-- Pre Game Elo Rating
-- Vegas Lines
-- Rolling Avg EPA (last 10)
-- Rolling Avg Points (last 10)
-- Avg Vegas Cover (last 10)
+Seasons are those in the repo; the current season appears once it has a finished game.
 
-**Post Season Game**
-- Coming Soon
+### Key columns
 
-****
+| Store | Keys | Contents |
+| --- | --- | --- |
+| Regular season game | `season`, `week`, `home_team`, `away_team` | `actual_*` results, `spread_line`, `total_line`, moneylines, rest, Elo, rolling spread and under cover, `home_` / `away_` team features ending `_offense` / `_defense`, penalties, ranks |
+| Fantasy | `season`, `week`, `espn_id` | ESPN ownership and `projected_*` stats, projection low and high scores, breakout and bust likelihoods, expert consensus rank |
+| Off player | `player_id`, `season`, `week` | `season_avg_*`, `form_*`, `last_*` stats |
 
-## Player Based Feature Stores
+Column meanings: [data/data_dictionaries/](data/data_dictionaries). Some of them describe tables this repo no longer builds.
 
-This repo builds feature stores for NFL players and teams, suitable for ML and analytics. Key modules:
+Upcoming games with a betting line are included, carrying each team's latest features and empty results.
 
-### Main Components
-
-- **src/components/player_state.py**
-  - `PlayerDataComponent`: Extracts, merges, and builds weekly states for all NFL players. Handles roster, starter, injury, depth chart, and game participation data. For PoC, focuses on QBs.
-
-- **src/components/player_rating.py**
-  - `PlayerRatingComponent`: Calculates weekly and overall ratings for players (PoC: QBs) using normalized stats, rolling averages, and regression to mean. Integrates Madden ratings and performance metrics.
-
-- **src/components/game.py**
-  - `GameComponent`: Processes game-level features, including rolling averages, Vegas lines, and Elo ratings for each matchup.
-
-- **src/components/team.py**
-  - `TeamComponent`: Aggregates team-level features and stats for modeling and analysis.
-
-- **src/extracts/elo.py**
-  - Functions to fetch and project team and QB Elo ratings, including logic for future weeks and regression to mean.
-
-- **src/transforms/player.py**
-  - Utility functions for player feature engineering, rating imputation, and preseason adjustments.
-
-### Data Sources
-- Play by Play: [NFLVerse](https://github.com/nflverse/nflverse-data)
-- Schedule: [NFLGameData](http://www.habitatring.com/schedule.php)
-- ELO: [TheEdgePredictor](https://github.com/theedgepredictor/elo-rating)
-
-### Wishful Thinking Data Sources
-
-**Collect Player data and dump as parquet**
-- Add career stats as attributes
-- Add Player Depth Chart Positions as attributes
-- Add NGS info as attributes
-- Add PFR advanced stats as attributes
-- Add Madden Ratings as attributes
-
----
-
-
-## Folder Structure
+## Run
 
 ```
-nfl-feature-store/
-│
-├── data/                      # Raw and processed data storage
-│   ├── feature_store/         # Feature store outputs
-│   └── pump/                  # Pumped/intermediate data
-│
-├── src/                       # Main source code for feature engineering
-│   ├── components/            # High-level feature store builders (player, team, game)
-│   │   ├── player_state.py    # Builds weekly player states (PoC: QBs)
-│   │   ├── player_rating.py   # Calculates player ratings (PoC: QBs)
-│   │   ├── game.py            # Game-level feature engineering
-│   │   ├── team.py            # Team-level feature engineering
-│   │   └── ...                # Other components
-│   ├── extracts/              # Data extraction utilities (Elo, games, stats, etc.)
-│   ├── transforms/            # Feature engineering utilities (player, game, stats)
-│   ├── formatters/            # Data formatting and cleaning helpers
-│   ├── feature_stores/        # Feature store creation scripts
-│   ├── pumps/                 # Data pumping utilities
-│   ├── utils.py               # General utility functions
-│   ├── consts.py              # Constants and config
-│   └── data_types.py          # Data type definitions
-│
-├── feature_store_runner.py    # Main runner script for ETL pipeline
-├── requirements.txt           # Python dependencies
-├── README.md                  # Project documentation
-└── .github/                   # GitHub Actions and CI/CD configs
+pip install -r requirements.txt
+python feature_store_runner.py
+python -m unittest tests.test_runner
 ```
 
----
+No environment variables are needed.
 
+The runner loads last season and this one, and writes only this one. It stops without writing when last season's file is missing or a check fails: blank or repeated keys, columns that differ from last season, a finished game missing or with the wrong score, or fantasy missing a finished week. With no finished game yet, it writes nothing. For finished games more than 2 days old, a team feature that was complete last season fails on any blank. A feature with gaps last season fails only if blank across all those games. In newer games, blanks in previously complete features are reported but allowed.
 
+## Schedule
 
+[`feature_store_data_trigger.yaml`](.github/workflows/feature_store_data_trigger.yaml) runs daily at 10:00 UTC (and on demand), then commits and pushes the data to `main`.
+
+## Related repos
+
+[nfl-model-store](https://github.com/theedgepredictor/nfl-model-store) reads the regular season game files from this repo's `main` branch.
