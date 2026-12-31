@@ -249,7 +249,7 @@ def athlete_id(athlete):
 def roster_lookup(teams):
     names, ids, active_teams = [], [], defaultdict(set)
     for code, team in teams.items():
-        players = {p["id"]: p for section in ("reserve", "players")
+        players = {p["id"]: p for section in ("reserve", "lineup_players", "players")
                    for p in team.get(section, []) if p.get("id")}
         for player in players.values():
             active_teams[player["id"]].add(code)

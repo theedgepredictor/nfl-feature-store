@@ -162,6 +162,13 @@ class OverlayTests(unittest.TestCase):
         older = injury_payload(report(status="Questionable", date="2026-12-30T14:00Z"))
         self.assertEqual(first, team_overlays(teams(), first, older, 2026, NOW))
 
+    def test_espn_id_matches_backup_even_when_names_differ(self):
+        roster = teams()
+        roster["BAL"]["lineup_players"] = [{"id": "backup", "name": "Roster Name", "rating": 59, "espn_id": "119"}]
+        mapped = team_overlays(roster, {}, injury_payload(report()), 2026, NOW)
+        self.assertEqual(mapped["BAL"]["injuries"][0]["id"], "backup")
+        self.assertEqual(mapped["BAL"]["injuries"][0]["rating"], 59)
+
 
 if __name__ == "__main__":
     unittest.main()
