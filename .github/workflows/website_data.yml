@@ -1,0 +1,104 @@
+name: Refresh website data
+
+on:
+  schedule:
+    - cron: '0 * * 9-12,1,2 *'
+    - cron: '30 11-23,0-4 * 9-12,1,2 *'
+  workflow_dispatch:
+    inputs:
+      snapshot:
+        description: Rebuild the current week's full payloads
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: feature-store-data
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - id: initial
+        name: Find the current slate and projection window
+        run: python website_refresh.py --include-cadence
+      - name: Refresh hourly live inputs first
+        if: steps.initial.outputs.season != '' && (github.event.schedule != '30 11-23,0-4 * 9-12,1,2 *' || steps.initial.outputs.inactives == 'true')
+        run: |
+          stadiums="$RUNNER_TEMP/nfl-stadiums.csv"
+          curl --fail --silent --show-error --location --max-time 30 \
+            https://raw.githubusercontent.com/theedgepredictor/nfl-model-store/main/matchup/stadiums.csv \
+            --output "$stadiums" || true
+          python website_live.py --stadiums "$stadiums"
+      - id: plan
+        name: Check whether a model rerun is due
+        if: steps.initial.outputs.season != ''
+        env:
+          FORCE_SNAPSHOT: ${{ inputs.snapshot }}
+        run: |
+          args=(--include-cadence)
+          if [[ "$FORCE_SNAPSHOT" == "true" ]]; then args+=(--force); fi
+          python website_refresh.py "${args[@]}"
+      - uses: actions/checkout@v4
+        if: steps.plan.outputs.snapshot == 'true'
+        with:
+          repository: theedgepredictor/nfl-model-store
+          path: model
+          persist-credentials: false
+      - if: steps.plan.outputs.snapshot == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            model/data/matchup_cache
+            model/data/review_cache
+          key: website-inputs-${{ steps.plan.outputs.season }}-${{ steps.plan.outputs.week }}
+          restore-keys: website-inputs-
+      - if: steps.plan.outputs.snapshot == 'true'
+        run: pip install -r model/matchup/requirements.txt
+      - id: build
+        name: Run required source pumps, models and site join
+        if: steps.plan.outputs.snapshot == 'true'
+        env:
+          SEASON: ${{ steps.plan.outputs.season }}
+          WEEK: ${{ steps.plan.outputs.week }}
+          SLOT: ${{ steps.plan.outputs.slot }}
+          SIGNAL: ${{ steps.plan.outputs.signal }}
+          INACTIVES: ${{ steps.plan.outputs.inactives }}
+        run: |
+          args=(--model model --season "$SEASON" --week "$WEEK" --slot "$SLOT" --signal "$SIGNAL")
+          if [[ "$INACTIVES" == "true" ]]; then args+=(--pregame-inactives); fi
+          python website_refresh.py "${args[@]}"
+      - name: Refresh live inputs for a newly indexed week
+        if: success() && steps.plan.outputs.snapshot == 'true'
+        env:
+          SEASON: ${{ steps.plan.outputs.season }}
+          WEEK: ${{ steps.plan.outputs.week }}
+        run: |
+          if [[ ! -f "data/website/live/$SEASON/$WEEK.json" ]]; then
+            python website_live.py --stadiums model/matchup/stadiums.csv
+          fi
+      - name: Publish validated website data and any available live update
+        if: always() && steps.initial.outputs.season != ''
+        env:
+          BUILD: ${{ steps.build.outcome }}
+        run: |
+          git config user.name "The Edge Predictor"
+          git config user.email theedgepredictor@gmail.com
+          if [[ "$BUILD" == "failure" ]]; then
+            git add -- data/website/live
+          else
+            git add -- data/website
+          fi
+          git diff --cached --quiet && exit 0
+          git commit -m "Refresh NFL website data"
+          git pull --rebase origin main
+          git push origin HEAD:main
