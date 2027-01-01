@@ -60,7 +60,11 @@ def main(root_path='./data/feature_store'):
         print(f"Running Feature Store: {name} for {season} (loads: {season - 1}-{season})")
         fs_df = meta['obj'](seasons, schedule=all_games)
         fs_df = fs_df[fs_df.season == season].copy()
-        meta['check'](fs_df, references[name], schedule)
+        previous_path = f"{root_path}/{name}/{season}.parquet"
+        previous = {}
+        if name == fantasy['name'] and os.path.exists(previous_path):
+            previous['previous'] = get_dataframe(previous_path)
+        meta['check'](fs_df, references[name], schedule, **previous)
         print(f"Adds: {round(fs_df.memory_usage(deep=True).sum() / (1024 ** 2), 2)} MB to the Feature Store")
         checked[name] = fs_df
 

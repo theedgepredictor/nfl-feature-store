@@ -69,7 +69,18 @@ def check_games(df, reference, schedule):
                          f'{saved.loc[empty.index[empty[lost].any(axis=1)], GAME_KEYS]}')
 
 
-def check_fantasy(df, reference, schedule):
+def fantasy_observations(rows, kickoff):
+    metadata = PROJECTION_METADATA | {'kickoff', 'projection_observed_at'}
+    espn = set(rows).difference(metadata, WATSON_SCHEMA, ECR_COLUMNS, {'expected_kickoff'})
+    ecr_day = pd.to_datetime(rows.scrape_date, format='%Y-%m-%d', errors='coerce')
+    ecr_upper = (ecr_day + pd.Timedelta(days=1)).dt.tz_localize('America/New_York').dt.tz_convert('UTC')
+    return (
+        ('ESPN', sorted(espn | {'projection_observed_at'}), provider_timestamp(rows.projection_observed_at).lt(kickoff)),
+        ('ECR', sorted(ECR_COLUMNS.intersection(rows)), ecr_upper.le(kickoff)),
+    )
+
+
+def check_fantasy(df, reference, schedule, *, previous=None):
     timing_columns = {'kickoff', 'projection_observed_at'}
     check_shape(df, reference, FANTASY_KEYS, additions=timing_columns)
     known_player = df.player_id.notna()
@@ -93,17 +104,24 @@ def check_fantasy(df, reference, schedule):
     if not kickoff.eq(rows.expected_kickoff).all():
         raise ValueError('fantasy kickoff differs from the scheduled team game')
 
-    metadata = PROJECTION_METADATA | timing_columns
-    espn_columns = set(df).difference(metadata, WATSON_SCHEMA, ECR_COLUMNS)
-    watson_columns = set(WATSON_SCHEMA).intersection(df).difference(metadata)
+    watson_columns = set(WATSON_SCHEMA).intersection(df).difference(PROJECTION_METADATA)
     if rows[sorted(watson_columns)].notna().any().any():
         raise ValueError('Watson fantasy values have no proven pregame observation')
-    ecr_day = pd.to_datetime(rows.scrape_date, format='%Y-%m-%d', errors='coerce')
-    ecr_upper = (ecr_day + pd.Timedelta(days=1)).dt.tz_localize('America/New_York').dt.tz_convert('UTC')
-    timing_checks = (
-        ('ESPN', espn_columns | {'projection_observed_at'}, provider_timestamp(rows.projection_observed_at).lt(kickoff)),
-        ('ECR', ECR_COLUMNS.intersection(df), ecr_upper.le(kickoff)),
-    )
-    for source, columns, eligible in timing_checks:
-        if (rows[sorted(columns)].notna().any(axis=1) & ~eligible).any():
+    for source, columns, eligible in fantasy_observations(rows, kickoff):
+        if (rows[columns].notna().any(axis=1) & ~eligible).any():
             raise ValueError(f'{source} fantasy values have no proven pregame observation')
+
+    # A mutable provider snapshot can lose an earlier observation after kickoff.
+    if previous is None or not timing_columns.issubset(previous):
+        return
+    prior = previous.merge(sides, on=keys, how='inner', validate='many_to_one')
+    prior['kickoff'] = provider_timestamp(prior.kickoff)
+    prior = prior[prior.kickoff.eq(prior.expected_kickoff)]
+    matching_keys = [*FANTASY_KEYS, 'team', 'kickoff']
+    prior = prior.set_index(matching_keys, drop=False)
+    current = rows.assign(kickoff=kickoff).set_index(matching_keys).reindex(prior.index)
+    for source, columns, eligible in fantasy_observations(prior, prior.kickoff):
+        lost = prior[columns].notna() & current.reindex(columns=columns).isna()
+        if (lost.any(axis=1) & eligible).any():
+            count = (lost.any(axis=1) & eligible).sum()
+            raise ValueError(f'{source} lost verified fantasy values for {count} unchanged player-games')

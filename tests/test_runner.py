@@ -232,6 +232,34 @@ class RunnerTest(unittest.TestCase):
             runner.main(self.root)
         self.assertEqual(old, self.read_bytes(GAMES, 2026))
 
+    def test_repeat_run_preserves_previously_verified_fantasy_values(self):
+        self.seed()
+        self.built[FANTASY] = lambda s: fantasy(s).assign(ecr=[4, None], scrape_date=[days_ago(11), None])
+        runner.main(self.root)
+        before = [self.read_bytes(name, 2026) for name in (GAMES, FANTASY)]
+
+        self.built[FANTASY] = fantasy
+        with self.assertRaisesRegex(ValueError, 'ECR lost verified fantasy values'):
+            runner.main(self.root)
+        self.assertEqual(before, [self.read_bytes(name, 2026) for name in (GAMES, FANTASY)])
+
+        self.built[FANTASY] = lambda s: fantasy(s).iloc[1:]
+        with self.assertRaisesRegex(ValueError, 'ESPN lost verified fantasy values'):
+            runner.main(self.root)
+        self.assertEqual(before, [self.read_bytes(name, 2026) for name in (GAMES, FANTASY)])
+
+    def test_fantasy_guard_allows_republished_schedule_and_legacy_migration(self):
+        self.seed()
+        fantasy(2026).to_parquet(self.path(FANTASY, 2026))
+        self.built[FANTASY] = lambda s: fantasy(s).iloc[1:]
+        runner.main(self.root)
+        self.assertEqual(pd.read_parquet(self.path(FANTASY, 2026)).espn_id.tolist(), [2])
+
+        self.schedule = self.schedule.assign(gametime=['13:00', '16:00', '13:00'])
+        self.built[FANTASY] = lambda s: fantasy(s).iloc[:1]
+        runner.main(self.root)
+        self.assertEqual(pd.read_parquet(self.path(FANTASY, 2026)).espn_id.tolist(), [1])
+
     def test_finished_game_without_a_line_remains_on_schedule(self):
         self.seed()
         runner.main(self.root)
