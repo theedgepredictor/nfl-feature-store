@@ -48,3 +48,33 @@ The runner loads last season and this one, and writes only this one. It stops wi
 ## Related repos
 
 [nfl-model-store](https://github.com/theedgepredictor/nfl-model-store) reads the regular season game files from this repo's `main` branch.
+
+## Website data
+
+The [website](https://github.com/theedgepredictor/theedgepredictor.github.io) reads these public files at runtime. The [model store](https://github.com/theedgepredictor/nfl-model-store) produces the underlying NFL page data.
+
+| Path under `data/website/` | Contents |
+| --- | --- |
+| `index.json` | Latest season and week and the complete weekly snapshots available to the site |
+| `games/<season>/<week>.json` | Weekly slate with matchup projections and results |
+| `teams/<season>/<week>.json` | Team pages keyed by team code under `teams` |
+| `edge/<season>/<week>.json` | Player lines, bets, metrics, and season simulation for the page snapshot |
+| `live/<season>/<week>.json` | Current-week odds, injuries and weather with observation times |
+| `reviews/index.json`, `reviews/<season>/<week>.json` | Game review index and weekly reviews |
+| `saved/<season>_<week>.json` | Forecast snapshots carried forward when rebuilding website data |
+
+The [data workflow](.github/workflows/website_data.yml) publishes the small live payload hourly in season. Each observation carries its time. A source outage keeps the last available value and its observation time.
+
+`website_refresh.py` is the runner for a full refresh. It refreshes the model's published inputs, runs the matchup and season models, joins player props and available reviews, then validates and publishes the week. New weeks and corrected finals trigger a full refresh. The workflow also checks the forecast inputs at these Eastern time windows:
+
+| Day | Projection checks |
+| --- | --- |
+| No games | 8 a.m. and 6 p.m. |
+| Night games only | 8 a.m., noon and about 60 minutes before kickoff |
+| Day games | 8 a.m. and about 60 minutes before each kickoff window |
+
+Changes in matched injury reports or weather trigger a run at the regular checks. The kickoff checks also refresh the model with current roster inactives for unstarted games in their window. ESPN news can trigger a check. The model reads its dated injury, roster and weather sources to decide what goes into a prediction. Schedules and results can arrive late, and GitHub schedules may be delayed. Saved projections are kept once their game starts.
+
+The initial full snapshots come from the former website archive for 2026 Weeks 16 and 17. Reviews for earlier weeks are available independently. Only full snapshots appear in the week picker.
+
+To package an existing model-store website export locally, run `python website_payloads.py <export-dir> --out <target-dir>`. The export directory contains `week.json` and `teams/`. Run `python -m unittest discover -s tests` for offline tests.

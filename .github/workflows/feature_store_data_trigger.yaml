@@ -10,6 +10,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: feature-store-data
+  cancel-in-progress: false
+
 jobs:
   nfl_feature_store_data_trigger:
     runs-on: ubuntu-latest
