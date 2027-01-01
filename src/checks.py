@@ -1,8 +1,14 @@
 """Checks a season's feature store before it replaces the saved file. Any failure raises."""
 import pandas as pd
 
+from nfl_data_loader.api.sources.events.games.games import edge_game_ids, schedule_kickoff
+from nfl_data_loader.api.sources.players.adv.fantasy.watson import WATSON_SCHEMA
+from nfl_data_loader.workflows.transforms.players.fantasy import PROJECTION_METADATA, provider_timestamp
+
 GAME_KEYS = ['season', 'week', 'home_team', 'away_team']
 FANTASY_KEYS = ['season', 'week', 'espn_id']
+ECR_COLUMNS = {'mergename', 'fp_page', 'ecr', 'sd', 'best', 'worst', 'player_owned_avg',
+               'player_owned_espn', 'player_owned_yahoo', 'rank_delta', 'scrape_date'}
 STATS_WAIT_DAYS = 2
 TEAM_FEATURES = ('_offense', '_defense', '_rank', '_penalty', '_penalty_yards')
 
@@ -11,25 +17,28 @@ def finished_games(schedule):
     return schedule[schedule.home_score.notna() & schedule.away_score.notna()]
 
 
-def check_shape(df, reference, keys):
+def check_shape(df, reference, keys, *, additions=()):
     if df[keys].isna().any().any() or df[keys].astype(str).apply(lambda col: col.str.strip() == '').any().any():
         raise ValueError(f'blank values in keys {keys}')
     if df.duplicated(keys).any():
         raise ValueError(f'repeated keys {keys}')
-    if set(df.columns) != set(reference.columns):
-        raise ValueError(f'columns differ from last season: missing {sorted(set(reference.columns) - set(df.columns))}, '
-                         f'new {sorted(set(df.columns) - set(reference.columns))}')
+    expected = set(reference.columns).union(additions)
+    if set(df.columns) != expected:
+        raise ValueError(f'columns differ from expected schema: missing {sorted(expected - set(df.columns))}, '
+                         f'new {sorted(set(df.columns) - expected)}')
 
 
 def check_games(df, reference, schedule):
-    check_shape(df.drop(columns='edge_game_id', errors='ignore'),
-                reference.drop(columns='edge_game_id', errors='ignore'), GAME_KEYS)
-    if 'espn' in schedule:
-        check_shape(df, df, ['edge_game_id'])
-    coverage = schedule[GAME_KEYS].merge(df[GAME_KEYS], on=GAME_KEYS, how='outer', indicator=True)
+    check_shape(df, reference, GAME_KEYS, additions=('edge_game_id',))
+    check_shape(df, df, ['edge_game_id'])
+    expected = schedule[GAME_KEYS].assign(expected_id=edge_game_ids(schedule))
+    coverage = expected.merge(df[[*GAME_KEYS, 'edge_game_id']], on=GAME_KEYS, how='outer',
+                              indicator=True, validate='one_to_one')
     missing = coverage[coverage['_merge'].ne('both')]
     if not missing.empty:
         raise ValueError(f'game coverage differs from schedule:\n{missing}')
+    if not coverage.edge_game_id.eq(coverage.expected_id).fillna(False).all():
+        raise ValueError('permanent game IDs differ from the schedule')
 
     pending = schedule.loc[schedule[['home_score', 'away_score']].isna().any(axis=1), GAME_KEYS]
     outcomes = [column for column in df if column.startswith('actual_')]
@@ -61,8 +70,40 @@ def check_games(df, reference, schedule):
 
 
 def check_fantasy(df, reference, schedule):
-    check_shape(df, reference, FANTASY_KEYS)
-    # The loader returns an empty table when a fetch fails.
+    timing_columns = {'kickoff', 'projection_observed_at'}
+    check_shape(df, reference, FANTASY_KEYS, additions=timing_columns)
+    known_player = df.player_id.notna()
+    if df[known_player].duplicated(['season', 'week', 'player_id']).any():
+        raise ValueError('repeated GSIS player-week')
+
     missing = sorted(set(finished_games(schedule).week) - set(df.week))
     if missing:
         raise ValueError(f'fantasy has no rows for finished weeks {missing}')
+
+    keys = ['season', 'week', 'team']
+    scheduled = schedule.assign(expected_kickoff=schedule_kickoff(schedule))
+    sides = pd.concat([
+        scheduled[['season', 'week', f'{side}_team', 'expected_kickoff']].rename(columns={f'{side}_team': 'team'})
+        for side in ('home', 'away')
+    ], ignore_index=True)
+    # Any ambiguous team-week cannot be published, even if the kickoffs agree.
+    sides = sides.drop_duplicates(keys, keep=False)
+    rows = df.merge(sides, on=keys, how='left', validate='many_to_one')
+    kickoff = provider_timestamp(rows.kickoff)
+    if not kickoff.eq(rows.expected_kickoff).all():
+        raise ValueError('fantasy kickoff differs from the scheduled team game')
+
+    metadata = PROJECTION_METADATA | timing_columns
+    espn_columns = set(df).difference(metadata, WATSON_SCHEMA, ECR_COLUMNS)
+    watson_columns = set(WATSON_SCHEMA).intersection(df).difference(metadata)
+    if rows[sorted(watson_columns)].notna().any().any():
+        raise ValueError('Watson fantasy values have no proven pregame observation')
+    ecr_day = pd.to_datetime(rows.scrape_date, format='%Y-%m-%d', errors='coerce')
+    ecr_upper = (ecr_day + pd.Timedelta(days=1)).dt.tz_localize('America/New_York').dt.tz_convert('UTC')
+    timing_checks = (
+        ('ESPN', espn_columns | {'projection_observed_at'}, provider_timestamp(rows.projection_observed_at).lt(kickoff)),
+        ('ECR', ECR_COLUMNS.intersection(df), ecr_upper.le(kickoff)),
+    )
+    for source, columns, eligible in timing_checks:
+        if (rows[sorted(columns)].notna().any(axis=1) & ~eligible).any():
+            raise ValueError(f'{source} fantasy values have no proven pregame observation')
