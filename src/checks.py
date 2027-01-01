@@ -22,14 +22,22 @@ def check_shape(df, reference, keys):
 
 
 def check_games(df, reference, schedule):
-    check_shape(df, reference, GAME_KEYS)
+    check_shape(df.drop(columns='edge_game_id', errors='ignore'),
+                reference.drop(columns='edge_game_id', errors='ignore'), GAME_KEYS)
+    if 'espn' in schedule:
+        check_shape(df, df, ['edge_game_id'])
+    coverage = schedule[GAME_KEYS].merge(df[GAME_KEYS], on=GAME_KEYS, how='outer', indicator=True)
+    missing = coverage[coverage['_merge'].ne('both')]
+    if not missing.empty:
+        raise ValueError(f'game coverage differs from schedule:\n{missing}')
+
+    pending = schedule.loc[schedule[['home_score', 'away_score']].isna().any(axis=1), GAME_KEYS]
+    outcomes = [column for column in df if column.startswith('actual_')]
+    if pending.merge(df, on=GAME_KEYS)[outcomes].notna().any().any():
+        raise ValueError('an unplayed game has an outcome')
 
     finished = finished_games(schedule)
-    no_line = finished.spread_line.isna() | finished.total_line.isna()
-    for game in finished[no_line].itertuples():
-        print(f'    Left out, no betting line: week {game.week} {game.away_team} at {game.home_team}')
-
-    saved = finished[~no_line].merge(df, on=GAME_KEYS, how='left')
+    saved = finished.merge(df, on=GAME_KEYS, how='left')
     wrong = saved[~((saved.actual_home_score == saved.home_score).fillna(False).astype(bool)
                     & (saved.actual_away_score == saved.away_score).fillna(False).astype(bool))]
     if len(wrong):

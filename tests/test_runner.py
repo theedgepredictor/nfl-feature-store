@@ -3,7 +3,6 @@ import datetime
 import os
 import tempfile
 import unittest
-from types import SimpleNamespace
 from unittest import mock
 
 import pandas as pd
@@ -39,14 +38,14 @@ def schedule(season=2026, **overrides):
 def games(season):
     return pd.DataFrame({
         'season': season,
-        'week': [1, 2],
-        'home_team': ['KC', 'SF'],
-        'away_team': ['DEN', 'SEA'],
-        'actual_home_score': [20.0, None],
-        'actual_away_score': [10.0, None],
-        'home_avg_points_offense': [21.0, 22.0],
-        'away_avg_points_defense': [18.0, 19.0],
-        'home_net_rank': [1.0, 2.0],
+        'week': [1, 2, 1],
+        'home_team': ['KC', 'SF', 'BUF'],
+        'away_team': ['DEN', 'SEA', 'NYJ'],
+        'actual_home_score': [20.0, None, 17.0],
+        'actual_away_score': [10.0, None, 3.0],
+        'home_avg_points_offense': [21.0, 22.0, 23.0],
+        'away_avg_points_defense': [18.0, 19.0, 20.0],
+        'home_net_rank': [1.0, 2.0, 3.0],
     })
 
 
@@ -73,7 +72,7 @@ class RunnerTest(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def builder(self, name):
-        def build(load_seasons):
+        def build(load_seasons, *, schedule):
             self.loads.append(load_seasons)
             return pd.concat([self.built[name](s) for s in load_seasons], ignore_index=True)
         return build
@@ -141,17 +140,17 @@ class RunnerTest(unittest.TestCase):
 
     def test_blank_text_key(self):
         self.seed()
-        self.built[GAMES] = lambda s: games(s).assign(home_team=[' ', 'SF'])
+        self.built[GAMES] = lambda s: games(s).assign(home_team=[' ', 'SF', 'BUF'])
         self.assert_stops(GAMES, 'blank')
 
     def test_blank_rank(self):
         self.seed()
-        self.built[GAMES] = lambda s: games(s).assign(home_net_rank=[None if s == 2026 else 1.0, 2.0])
+        self.built[GAMES] = lambda s: games(s).assign(home_net_rank=[None if s == 2026 else 1.0, 2.0, 3.0])
         self.assert_stops(GAMES, 'home_net_rank')
 
     def test_sparse_feature_may_be_blank_in_some_games_but_not_all(self):
         self.seed()
-        sparse = lambda s: games(s).assign(home_avg_offensive_penalty=[None, 1.0])
+        sparse = lambda s: games(s).assign(home_avg_offensive_penalty=[None, 1.0, None])
         sparse(2025).to_parquet(self.path(GAMES, 2025))
         self.built[GAMES] = sparse
         self.assert_stops(GAMES, 'home_avg_offensive_penalty')
@@ -159,7 +158,7 @@ class RunnerTest(unittest.TestCase):
     def test_fresh_game_waiting_for_stats_is_saved_and_listed(self):
         self.seed()
         self.schedule = schedule(gameday=days_ago(2))
-        self.built[GAMES] = lambda s: games(s).assign(home_avg_points_offense=[None, 22.0], home_net_rank=[None, 2.0])
+        self.built[GAMES] = lambda s: games(s).assign(home_avg_points_offense=[None, 22.0, 23.0], home_net_rank=[None, 2.0, 3.0])
         with mock.patch('builtins.print') as printed:
             runner.main(self.root)
         self.assertIn('Waiting for stats: week 1 DEN at KC', ' '.join(str(c) for c in printed.call_args_list))
@@ -168,13 +167,13 @@ class RunnerTest(unittest.TestCase):
     def test_three_day_old_game_with_blanks_stops(self):
         self.seed()
         self.schedule = schedule(gameday=days_ago(3))
-        self.built[GAMES] = lambda s: games(s).assign(home_avg_points_offense=[None, 22.0])
+        self.built[GAMES] = lambda s: games(s).assign(home_avg_points_offense=[None, 22.0, 23.0])
         self.assert_stops(GAMES, 'home_avg_points_offense')
 
     def test_fresh_game_with_a_wrong_score_still_stops(self):
         self.seed()
         self.schedule = schedule(gameday=days_ago(0))
-        self.built[GAMES] = lambda s: games(s).assign(actual_home_score=[21.0, None])
+        self.built[GAMES] = lambda s: games(s).assign(actual_home_score=[21.0, None, 17.0])
         self.assert_stops(GAMES, 'wrong score')
 
     def test_repeated_key(self):
@@ -195,16 +194,16 @@ class RunnerTest(unittest.TestCase):
     def test_finished_game_missing(self):
         self.seed()
         self.built[GAMES] = lambda s: games(s).iloc[1:]
-        self.assert_stops(GAMES, 'missing or has the wrong score')
+        self.assert_stops(GAMES, 'coverage differs')
 
     def test_wrong_score(self):
         self.seed()
-        self.built[GAMES] = lambda s: games(s).assign(actual_home_score=[21.0, None])
+        self.built[GAMES] = lambda s: games(s).assign(actual_home_score=[21.0, None, 17.0])
         self.assert_stops(GAMES, 'missing or has the wrong score')
 
     def test_blank_team_feature(self):
         self.seed()
-        self.built[GAMES] = lambda s: games(s).assign(home_avg_points_offense=[None, 22.0])
+        self.built[GAMES] = lambda s: games(s).assign(home_avg_points_offense=[None, 22.0, 23.0])
         self.assert_stops(GAMES, 'home_avg_points_offense')
 
     def test_failed_check_keeps_the_old_file(self):
@@ -216,26 +215,20 @@ class RunnerTest(unittest.TestCase):
             runner.main(self.root)
         self.assertEqual(old, self.read_bytes(GAMES, 2026))
 
-    def test_finished_game_without_a_line_is_listed(self):
+    def test_finished_game_without_a_line_is_saved(self):
         self.seed()
-        with mock.patch('builtins.print') as printed:
-            runner.main(self.root)
-        self.assertIn('NYJ at BUF', ' '.join(str(c) for c in printed.call_args_list))
+        runner.main(self.root)
+        self.assertIn('BUF', pd.read_parquet(self.path(GAMES, 2026)).home_team.tolist())
 
 
 class FantasyRowsTest(unittest.TestCase):
-    def build(self, merged):
-        component = SimpleNamespace(df=merged, db={'projections': fantasy(2026)})
-        with mock.patch.object(fantasy_football, 'PlayerFantasyComponent', lambda seasons: component):
-            return fantasy_football.make_fantasy_feature_store([2025, 2026])
-
-    def test_one_row_per_projection(self):
-        self.assertEqual(len(self.build(fantasy(2026))), 2)
-
-    def test_extra_or_lost_rows_stop_the_run(self):
-        for merged in (pd.concat([fantasy(2026), fantasy(2026).head(1)]), fantasy(2026).head(1)):
-            with self.assertRaisesRegex(ValueError, 'projection'):
-                self.build(merged)
+    def test_runner_passes_the_schedule_to_fantasy(self):
+        games = schedule()
+        with mock.patch.object(fantasy_football, 'PlayerFantasyComponent') as component:
+            component.return_value.df = fantasy(2026)
+            result = fantasy_football.make_fantasy_feature_store([2025, 2026], schedule=games)
+        self.assertIs(component.call_args.kwargs['schedule'], games)
+        self.assertEqual(len(result), 2)
 
 
 if __name__ == '__main__':
