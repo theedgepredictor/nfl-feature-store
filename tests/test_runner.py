@@ -59,7 +59,7 @@ def fantasy(season):
         'season': season, 'week': [1, 1], 'team': ['KC', 'BUF'], 'espn_id': [1, 2],
         'player_id': ['00-1', '00-2'], 'projected_points': [9.0, 8.0],
         'projection_score': [None, None], 'data_timestamp': [None, None],
-        'ecr': [None, None], 'scrape_date': [None, None],
+        'ecr': [None, None], 'best': [None, None], 'scrape_date': [None, None],
     })
 
 
@@ -232,33 +232,58 @@ class RunnerTest(unittest.TestCase):
             runner.main(self.root)
         self.assertEqual(old, self.read_bytes(GAMES, 2026))
 
-    def test_repeat_run_preserves_previously_verified_fantasy_values(self):
+    def test_repeat_run_recovers_whole_observations_and_missing_player_row(self):
         self.seed()
-        self.built[FANTASY] = lambda s: fantasy(s).assign(ecr=[4, None], scrape_date=[days_ago(11), None])
+        self.built[FANTASY] = lambda s: fantasy(s).assign(ecr=[4, None], best=[3, None], scrape_date=[days_ago(11), None])
         runner.main(self.root)
-        before = [self.read_bytes(name, 2026) for name in (GAMES, FANTASY)]
+        original = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
 
-        self.built[FANTASY] = fantasy
-        with self.assertRaisesRegex(ValueError, 'ECR lost verified fantasy values'):
-            runner.main(self.root)
-        self.assertEqual(before, [self.read_bytes(name, 2026) for name in (GAMES, FANTASY)])
+        self.built[FANTASY] = lambda s: fantasy(s).assign(
+            projected_points=[10.0, 11.0], ecr=[7, None], scrape_date=[days_ago(12), None]
+        ).head(1)
+        runner.main(self.root)
+        refreshed = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
+        self.assertEqual(refreshed.loc[1, 'projected_points'], 10.0)
+        self.assertEqual(refreshed.loc[1, ['ecr', 'best', 'scrape_date']].tolist(), [4, 3, days_ago(11)])
+        pd.testing.assert_series_equal(refreshed.loc[2], original.loc[2], check_dtype=False)
 
-        self.built[FANTASY] = lambda s: fantasy(s).iloc[1:]
-        with self.assertRaisesRegex(ValueError, 'ESPN lost verified fantasy values'):
-            runner.main(self.root)
-        self.assertEqual(before, [self.read_bytes(name, 2026) for name in (GAMES, FANTASY)])
+    def test_fantasy_recovery_respects_both_kickoffs(self):
+        self.seed()
+        runner.main(self.root)
+        previous = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
+        self.schedule = self.schedule.assign(gametime=['14:00', '11:00', '13:00'])
+        self.built[FANTASY] = lambda s: fantasy(s).assign(projected_points=[None, None])
+        runner.main(self.root)
+        refreshed = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
+        self.assertEqual(refreshed.loc[1, 'kickoff'], previous.loc[1, 'kickoff'] + pd.Timedelta(hours=1))
+        self.assertEqual(refreshed.loc[1, 'projection_observed_at'], previous.loc[1, 'projection_observed_at'])
+        self.assertEqual(refreshed.loc[1, 'projected_points'], 9.0)
+        self.assertTrue(pd.isna(refreshed.loc[2, 'projected_points']))
 
-    def test_fantasy_guard_allows_republished_schedule_and_legacy_migration(self):
+    def test_fantasy_recovery_does_not_overwrite_a_changed_team(self):
+        self.seed()
+        runner.main(self.root)
+        self.built[FANTASY] = lambda s: fantasy(s).assign(team=['BUF', 'BUF'], projected_points=[None, 8.0])
+        runner.main(self.root)
+        refreshed = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
+        self.assertEqual(refreshed.loc[1, 'team'], 'BUF')
+        self.assertTrue(pd.isna(refreshed.loc[1, 'projected_points']))
+
+    def test_fantasy_recovery_does_not_duplicate_a_remapped_player(self):
+        self.seed()
+        runner.main(self.root)
+        self.built[FANTASY] = lambda s: fantasy(s).assign(espn_id=[3, 2], projected_points=[10.0, 8.0])
+        runner.main(self.root)
+        refreshed = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
+        self.assertEqual(set(refreshed.index), {2, 3})
+        self.assertEqual(refreshed.loc[3, 'projected_points'], 10.0)
+
+    def test_fantasy_recovery_does_not_require_a_legacy_snapshot(self):
         self.seed()
         fantasy(2026).to_parquet(self.path(FANTASY, 2026))
         self.built[FANTASY] = lambda s: fantasy(s).iloc[1:]
         runner.main(self.root)
         self.assertEqual(pd.read_parquet(self.path(FANTASY, 2026)).espn_id.tolist(), [2])
-
-        self.schedule = self.schedule.assign(gametime=['13:00', '16:00', '13:00'])
-        self.built[FANTASY] = lambda s: fantasy(s).iloc[:1]
-        runner.main(self.root)
-        self.assertEqual(pd.read_parquet(self.path(FANTASY, 2026)).espn_id.tolist(), [1])
 
     def test_finished_game_without_a_line_remains_on_schedule(self):
         self.seed()

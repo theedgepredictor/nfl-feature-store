@@ -7,6 +7,8 @@ from nfl_data_loader.workflows.transforms.players.fantasy import PROJECTION_META
 
 GAME_KEYS = ['season', 'week', 'home_team', 'away_team']
 FANTASY_KEYS = ['season', 'week', 'espn_id']
+FANTASY_TEAM_KEYS = ['season', 'week', 'team']
+FANTASY_TIMING = {'kickoff', 'projection_observed_at'}
 ECR_COLUMNS = {'mergename', 'fp_page', 'ecr', 'sd', 'best', 'worst', 'player_owned_avg',
                'player_owned_espn', 'player_owned_yahoo', 'rank_delta', 'scrape_date'}
 STATS_WAIT_DAYS = 2
@@ -80,9 +82,8 @@ def fantasy_observations(rows, kickoff):
     )
 
 
-def check_fantasy(df, reference, schedule, *, previous=None):
-    timing_columns = {'kickoff', 'projection_observed_at'}
-    check_shape(df, reference, FANTASY_KEYS, additions=timing_columns)
+def check_fantasy(df, reference, schedule):
+    check_shape(df, reference, FANTASY_KEYS, additions=FANTASY_TIMING)
     known_player = df.player_id.notna()
     if df[known_player].duplicated(['season', 'week', 'player_id']).any():
         raise ValueError('repeated GSIS player-week')
@@ -91,15 +92,7 @@ def check_fantasy(df, reference, schedule, *, previous=None):
     if missing:
         raise ValueError(f'fantasy has no rows for finished weeks {missing}')
 
-    keys = ['season', 'week', 'team']
-    scheduled = schedule.assign(expected_kickoff=schedule_kickoff(schedule))
-    sides = pd.concat([
-        scheduled[['season', 'week', f'{side}_team', 'expected_kickoff']].rename(columns={f'{side}_team': 'team'})
-        for side in ('home', 'away')
-    ], ignore_index=True)
-    # Any ambiguous team-week cannot be published, even if the kickoffs agree.
-    sides = sides.drop_duplicates(keys, keep=False)
-    rows = df.merge(sides, on=keys, how='left', validate='many_to_one')
+    rows = df.merge(fantasy_sides(schedule), on=FANTASY_TEAM_KEYS, how='left', validate='many_to_one')
     kickoff = provider_timestamp(rows.kickoff)
     if not kickoff.eq(rows.expected_kickoff).all():
         raise ValueError('fantasy kickoff differs from the scheduled team game')
@@ -111,17 +104,68 @@ def check_fantasy(df, reference, schedule, *, previous=None):
         if (rows[columns].notna().any(axis=1) & ~eligible).any():
             raise ValueError(f'{source} fantasy values have no proven pregame observation')
 
-    # A mutable provider snapshot can lose an earlier observation after kickoff.
-    if previous is None or not timing_columns.issubset(previous):
-        return
-    prior = previous.merge(sides, on=keys, how='inner', validate='many_to_one')
-    prior['kickoff'] = provider_timestamp(prior.kickoff)
-    prior = prior[prior.kickoff.eq(prior.expected_kickoff)]
-    matching_keys = [*FANTASY_KEYS, 'team', 'kickoff']
-    prior = prior.set_index(matching_keys, drop=False)
-    current = rows.assign(kickoff=kickoff).set_index(matching_keys).reindex(prior.index)
-    for source, columns, eligible in fantasy_observations(prior, prior.kickoff):
-        lost = prior[columns].notna() & current.reindex(columns=columns).isna()
-        if (lost.any(axis=1) & eligible).any():
-            count = (lost.any(axis=1) & eligible).sum()
-            raise ValueError(f'{source} lost verified fantasy values for {count} unchanged player-games')
+
+def fantasy_sides(schedule):
+    scheduled = schedule.assign(expected_kickoff=schedule_kickoff(schedule))
+    sides = pd.concat([
+        scheduled[['season', 'week', f'{side}_team', 'expected_kickoff']].rename(columns={f'{side}_team': 'team'})
+        for side in ('home', 'away')
+    ], ignore_index=True)
+    # Any ambiguous team-week cannot be published, even if the kickoffs agree.
+    return sides.drop_duplicates(FANTASY_TEAM_KEYS, keep=False)
+
+
+def carry_fantasy_observations(df, previous, previous_games, schedule):
+    if not FANTASY_TIMING.issubset(previous) or 'edge_game_id' not in previous_games:
+        return df
+
+    # Require the same game and matchup even when kickoff changes.
+    game_keys = [*GAME_KEYS, 'edge_game_id']
+    same_games = schedule.assign(edge_game_id=edge_game_ids(schedule)).merge(
+        previous_games[game_keys], on=game_keys, validate='one_to_one'
+    )
+    same_sides = fantasy_sides(same_games)
+    sides = fantasy_sides(schedule).merge(same_sides, on=[*FANTASY_TEAM_KEYS, 'expected_kickoff'])
+    prior = previous.merge(sides, on=FANTASY_TEAM_KEYS, validate='many_to_one')
+    prior = prior.set_index(FANTASY_KEYS, verify_integrity=True)
+    old_kickoff = provider_timestamp(prior.kickoff)
+    prior = prior[old_kickoff.notna() & prior.expected_kickoff.notna()]
+    old_kickoff = old_kickoff.loc[prior.index]
+
+    current = df.set_index(FANTASY_KEYS, verify_integrity=True)
+    present = prior.index.isin(current.index)
+    refreshed = current.reindex(prior.index)
+    both_mapped = refreshed.player_id.notna() & prior.player_id.notna()
+    same_player = refreshed.player_id.eq(prior.player_id).fillna(False)
+    same_team = refreshed.team.eq(prior.team).fillna(False)
+    safe = ~present | (same_team & (~both_mapped | same_player))
+
+    # An archived provider ID can have a new alias for the same GSIS player.
+    gsis_keys = ['season', 'week', 'player_id']
+    mapped = current.reset_index().dropna(subset=['player_id'])
+    duplicate_gsis = prior.player_id.notna() & pd.MultiIndex.from_frame(
+        prior.reset_index()[gsis_keys]
+    ).isin(pd.MultiIndex.from_frame(mapped[gsis_keys]))
+    safe &= ~duplicate_gsis | (present & same_player)
+
+    earlier_cutoff = old_kickoff.where(old_kickoff.le(prior.expected_kickoff), prior.expected_kickoff)
+    restored = current.copy()
+    missing = prior.loc[~present].reindex(columns=current.columns).copy()
+    missing['kickoff'] = prior.loc[missing.index, 'expected_kickoff']
+    missing.loc[:, list(set(WATSON_SCHEMA).intersection(missing).difference(PROJECTION_METADATA))] = pd.NA
+    recovered = pd.Series(False, index=missing.index)
+    for source, columns, eligible in fantasy_observations(prior, earlier_cutoff):
+        columns = [column for column in columns if column in current]
+        # Carry the original values and timestamp as one observation.
+        lost = prior[columns].notna() & refreshed.reindex(columns=columns).isna()
+        recover = safe & eligible & lost.any(axis=1)
+        existing_keys = prior.index[recover & present]
+        missing_keys = prior.index[recover & ~present]
+        if not existing_keys.empty:
+            restored.loc[existing_keys, columns] = prior.loc[existing_keys, columns]
+        missing.loc[~missing.index.isin(missing_keys), columns] = pd.NA
+        recovered.loc[missing_keys] = True
+        if recover.any():
+            print(f'    Fantasy {source} carried forward {recover.sum()} proven player-game observations')
+
+    return pd.concat([restored, missing[recovered]]).reset_index() if recovered.any() else restored.reset_index()
