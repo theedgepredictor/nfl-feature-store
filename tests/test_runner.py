@@ -247,6 +247,19 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(refreshed.loc[1, ['ecr', 'best', 'scrape_date']].tolist(), [4, 3, days_ago(11)])
         pd.testing.assert_series_equal(refreshed.loc[2], original.loc[2], check_dtype=False)
 
+    def test_newer_eligible_ecr_keeps_its_optional_blank(self):
+        self.seed()
+        self.built[FANTASY] = lambda s: fantasy(s).assign(
+            ecr=[4, None], best=[3, None], scrape_date=[days_ago(12), None]
+        )
+        runner.main(self.root)
+        self.built[FANTASY] = lambda s: fantasy(s).assign(ecr=[7, None], scrape_date=[days_ago(11), None])
+        runner.main(self.root)
+        refreshed = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
+        self.assertEqual(refreshed.loc[1, 'ecr'], 7)
+        self.assertTrue(pd.isna(refreshed.loc[1, 'best']))
+        self.assertEqual(refreshed.loc[1, 'scrape_date'], days_ago(11))
+
     def test_fantasy_recovery_respects_both_kickoffs(self):
         self.seed()
         runner.main(self.root)
@@ -277,6 +290,17 @@ class RunnerTest(unittest.TestCase):
         refreshed = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
         self.assertEqual(set(refreshed.index), {2, 3})
         self.assertEqual(refreshed.loc[3, 'projected_points'], 10.0)
+
+    def test_fantasy_recovery_carries_a_missing_projection_to_the_new_alias(self):
+        self.seed()
+        runner.main(self.root)
+        previous = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
+        self.built[FANTASY] = lambda s: fantasy(s).assign(espn_id=[3, 2], projected_points=[None, 8.0])
+        runner.main(self.root)
+        refreshed = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
+        self.assertEqual(set(refreshed.index), {2, 3})
+        self.assertEqual(refreshed.loc[3, 'projected_points'], 9.0)
+        self.assertEqual(refreshed.loc[3, 'projection_observed_at'], previous.loc[1, 'projection_observed_at'])
 
     def test_fantasy_recovery_does_not_require_a_legacy_snapshot(self):
         self.seed()

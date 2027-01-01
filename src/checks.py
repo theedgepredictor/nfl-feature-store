@@ -76,9 +76,10 @@ def fantasy_observations(rows, kickoff):
     espn = set(rows).difference(metadata, WATSON_SCHEMA, ECR_COLUMNS, {'expected_kickoff'})
     ecr_day = pd.to_datetime(rows.scrape_date, format='%Y-%m-%d', errors='coerce')
     ecr_upper = (ecr_day + pd.Timedelta(days=1)).dt.tz_localize('America/New_York').dt.tz_convert('UTC')
+    projected_at = provider_timestamp(rows.projection_observed_at)
     return (
-        ('ESPN', sorted(espn | {'projection_observed_at'}), provider_timestamp(rows.projection_observed_at).lt(kickoff)),
-        ('ECR', sorted(ECR_COLUMNS.intersection(rows)), ecr_upper.le(kickoff)),
+        ('ESPN', sorted(espn | {'projection_observed_at'}), projected_at, projected_at.lt(kickoff)),
+        ('ECR', sorted(ECR_COLUMNS.intersection(rows)), ecr_upper, ecr_upper.le(kickoff)),
     )
 
 
@@ -100,7 +101,7 @@ def check_fantasy(df, reference, schedule):
     watson_columns = set(WATSON_SCHEMA).intersection(df).difference(PROJECTION_METADATA)
     if rows[sorted(watson_columns)].notna().any().any():
         raise ValueError('Watson fantasy values have no proven pregame observation')
-    for source, columns, eligible in fantasy_observations(rows, kickoff):
+    for source, columns, _, eligible in fantasy_observations(rows, kickoff):
         if (rows[columns].notna().any(axis=1) & ~eligible).any():
             raise ValueError(f'{source} fantasy values have no proven pregame observation')
 
@@ -127,12 +128,20 @@ def carry_fantasy_observations(df, previous, previous_games, schedule):
     same_sides = fantasy_sides(same_games)
     sides = fantasy_sides(schedule).merge(same_sides, on=[*FANTASY_TEAM_KEYS, 'expected_kickoff'])
     prior = previous.merge(sides, on=FANTASY_TEAM_KEYS, validate='many_to_one')
+    current = df.set_index(FANTASY_KEYS, verify_integrity=True)
+    prior_keys = pd.MultiIndex.from_frame(prior[FANTASY_KEYS])
+    alias_keys = [*FANTASY_TEAM_KEYS, 'player_id']
+    aliases = df.loc[~current.index.isin(prior_keys) & df.player_id.notna(), [*alias_keys, 'espn_id']]
+    aliases = aliases[~aliases.duplicated(alias_keys, keep=False)]
+    alias_ids = prior[alias_keys].merge(aliases, on=alias_keys, how='left', validate='many_to_one').espn_id
+    # Exact provider matches claim their rows first. A unique same-team GSIS match can claim a new ID.
+    remap = ~prior_keys.isin(current.index) & ~prior.duplicated(alias_keys, keep=False) & alias_ids.notna()
+    prior['espn_id'] = prior.espn_id.where(~remap, alias_ids)
     prior = prior.set_index(FANTASY_KEYS, verify_integrity=True)
     old_kickoff = provider_timestamp(prior.kickoff)
     prior = prior[old_kickoff.notna() & prior.expected_kickoff.notna()]
     old_kickoff = old_kickoff.loc[prior.index]
 
-    current = df.set_index(FANTASY_KEYS, verify_integrity=True)
     present = prior.index.isin(current.index)
     refreshed = current.reindex(prior.index)
     both_mapped = refreshed.player_id.notna() & prior.player_id.notna()
@@ -154,11 +163,17 @@ def carry_fantasy_observations(df, previous, previous_games, schedule):
     missing['kickoff'] = prior.loc[missing.index, 'expected_kickoff']
     missing.loc[:, list(set(WATSON_SCHEMA).intersection(missing).difference(PROJECTION_METADATA))] = pd.NA
     recovered = pd.Series(False, index=missing.index)
-    for source, columns, eligible in fantasy_observations(prior, earlier_cutoff):
+    current_observations = fantasy_observations(refreshed, provider_timestamp(refreshed.kickoff))
+    for original, latest in zip(fantasy_observations(prior, earlier_cutoff), current_observations):
+        source, columns, observed, eligible = original
+        _, _, refreshed_at, refreshed_eligible = latest
         columns = [column for column in columns if column in current]
+        # A newer complete observation keeps its own values, including optional blanks.
+        metric = 'projected_points' if source == 'ESPN' else 'ecr'
+        newer = refreshed_eligible & refreshed[metric].notna() & refreshed_at.gt(observed)
         # Carry the original values and timestamp as one observation.
         lost = prior[columns].notna() & refreshed.reindex(columns=columns).isna()
-        recover = safe & eligible & lost.any(axis=1)
+        recover = safe & eligible & lost.any(axis=1) & ~newer
         existing_keys = prior.index[recover & present]
         missing_keys = prior.index[recover & ~present]
         if not existing_keys.empty:
