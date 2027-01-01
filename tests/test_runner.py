@@ -3,13 +3,13 @@ import datetime
 import os
 import tempfile
 import unittest
-from types import SimpleNamespace
 from unittest import mock
 
 import pandas as pd
 
 import feature_store_runner as runner
-from src.pipelines.fantasy import fantasy_football
+from nfl_data_loader.api.sources.events.games.games import schedule_kickoff
+from src.checks import check_fantasy
 
 GAMES = 'event/regular_season_game'
 FANTASY = 'player/fantasy'
@@ -26,6 +26,8 @@ def schedule(season=2026, **overrides):
         'season': season,
         'week': [1, 1, 2],
         'gameday': days_ago(10),
+        'gametime': '13:00',
+        'espn': [11, 12, 13],
         'home_team': ['KC', 'BUF', 'SF'],
         'away_team': ['DEN', 'NYJ', 'SEA'],
         'home_score': [20.0, 17.0, None],
@@ -39,19 +41,32 @@ def schedule(season=2026, **overrides):
 def games(season):
     return pd.DataFrame({
         'season': season,
-        'week': [1, 2],
-        'home_team': ['KC', 'SF'],
-        'away_team': ['DEN', 'SEA'],
-        'actual_home_score': [20.0, None],
-        'actual_away_score': [10.0, None],
-        'home_avg_points_offense': [21.0, 22.0],
-        'away_avg_points_defense': [18.0, 19.0],
-        'home_net_rank': [1.0, 2.0],
+        'week': [1, 1, 2],
+        'home_team': ['KC', 'BUF', 'SF'],
+        'away_team': ['DEN', 'NYJ', 'SEA'],
+        'edge_game_id': ['tep-nfl-espn-11', 'tep-nfl-espn-12', 'tep-nfl-espn-13'],
+        'actual_home_score': [20.0, 17.0, None],
+        'actual_away_score': [10.0, 3.0, None],
+        'actual_away_team_win': [False, False, None],
+        'home_avg_points_offense': [21.0, 21.0, 22.0],
+        'away_avg_points_defense': [18.0, 18.0, 19.0],
+        'home_net_rank': [1.0, 2.0, 3.0],
     })
 
 
 def fantasy(season):
-    return pd.DataFrame({'season': season, 'week': [1, 1], 'espn_id': [1, 2], 'projected_points': [9.0, 8.0]})
+    return pd.DataFrame({
+        'season': season, 'week': [1, 1], 'team': ['KC', 'BUF'], 'espn_id': [1, 2],
+        'player_id': ['00-1', '00-2'], 'projected_points': [9.0, 8.0],
+        'projection_score': [None, None], 'data_timestamp': [None, None],
+        'ecr': [None, None], 'best': [None, None], 'scrape_date': [None, None],
+    })
+
+
+def with_fantasy_timing(rows, games):
+    times = games.assign(kickoff=schedule_kickoff(games)).set_index('home_team').kickoff
+    kickoff = rows.team.map(times)
+    return rows.assign(kickoff=kickoff, projection_observed_at=kickoff - pd.Timedelta(hours=1))
 
 
 class RunnerTest(unittest.TestCase):
@@ -73,9 +88,10 @@ class RunnerTest(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def builder(self, name):
-        def build(load_seasons):
+        def build(load_seasons, *, schedule):
             self.loads.append(load_seasons)
-            return pd.concat([self.built[name](s) for s in load_seasons], ignore_index=True)
+            data = pd.concat([self.built[name](s) for s in load_seasons], ignore_index=True)
+            return with_fantasy_timing(data, schedule) if name == FANTASY else data
         return build
 
     def path(self, name, season):
@@ -84,7 +100,7 @@ class RunnerTest(unittest.TestCase):
     def seed(self):
         for name, make in [(GAMES, games), (FANTASY, fantasy)]:
             os.makedirs(f'{self.root}/{name}')
-            make(2025).to_parquet(self.path(name, 2025))
+            make(2025).drop(columns='edge_game_id', errors='ignore').to_parquet(self.path(name, 2025))
 
     def read_bytes(self, name, season):
         with open(self.path(name, season), 'rb') as f:
@@ -141,17 +157,17 @@ class RunnerTest(unittest.TestCase):
 
     def test_blank_text_key(self):
         self.seed()
-        self.built[GAMES] = lambda s: games(s).assign(home_team=[' ', 'SF'])
+        self.built[GAMES] = lambda s: games(s).assign(home_team=[' ', 'BUF', 'SF'])
         self.assert_stops(GAMES, 'blank')
 
     def test_blank_rank(self):
         self.seed()
-        self.built[GAMES] = lambda s: games(s).assign(home_net_rank=[None if s == 2026 else 1.0, 2.0])
+        self.built[GAMES] = lambda s: games(s).assign(home_net_rank=[None if s == 2026 else 1.0, 2.0, 3.0])
         self.assert_stops(GAMES, 'home_net_rank')
 
     def test_sparse_feature_may_be_blank_in_some_games_but_not_all(self):
         self.seed()
-        sparse = lambda s: games(s).assign(home_avg_offensive_penalty=[None, 1.0])
+        sparse = lambda s: games(s).assign(home_avg_offensive_penalty=[None, None, 1.0])
         sparse(2025).to_parquet(self.path(GAMES, 2025))
         self.built[GAMES] = sparse
         self.assert_stops(GAMES, 'home_avg_offensive_penalty')
@@ -159,7 +175,7 @@ class RunnerTest(unittest.TestCase):
     def test_fresh_game_waiting_for_stats_is_saved_and_listed(self):
         self.seed()
         self.schedule = schedule(gameday=days_ago(2))
-        self.built[GAMES] = lambda s: games(s).assign(home_avg_points_offense=[None, 22.0], home_net_rank=[None, 2.0])
+        self.built[GAMES] = lambda s: games(s).assign(home_avg_points_offense=[None, 21.0, 22.0], home_net_rank=[None, 2.0, 3.0])
         with mock.patch('builtins.print') as printed:
             runner.main(self.root)
         self.assertIn('Waiting for stats: week 1 DEN at KC', ' '.join(str(c) for c in printed.call_args_list))
@@ -168,13 +184,13 @@ class RunnerTest(unittest.TestCase):
     def test_three_day_old_game_with_blanks_stops(self):
         self.seed()
         self.schedule = schedule(gameday=days_ago(3))
-        self.built[GAMES] = lambda s: games(s).assign(home_avg_points_offense=[None, 22.0])
+        self.built[GAMES] = lambda s: games(s).assign(home_avg_points_offense=[None, 21.0, 22.0])
         self.assert_stops(GAMES, 'home_avg_points_offense')
 
     def test_fresh_game_with_a_wrong_score_still_stops(self):
         self.seed()
         self.schedule = schedule(gameday=days_ago(0))
-        self.built[GAMES] = lambda s: games(s).assign(actual_home_score=[21.0, None])
+        self.built[GAMES] = lambda s: games(s).assign(actual_home_score=[21.0, 17.0, None])
         self.assert_stops(GAMES, 'wrong score')
 
     def test_repeated_key(self):
@@ -195,16 +211,16 @@ class RunnerTest(unittest.TestCase):
     def test_finished_game_missing(self):
         self.seed()
         self.built[GAMES] = lambda s: games(s).iloc[1:]
-        self.assert_stops(GAMES, 'missing or has the wrong score')
+        self.assert_stops(GAMES, 'coverage differs from schedule')
 
     def test_wrong_score(self):
         self.seed()
-        self.built[GAMES] = lambda s: games(s).assign(actual_home_score=[21.0, None])
+        self.built[GAMES] = lambda s: games(s).assign(actual_home_score=[21.0, 17.0, None])
         self.assert_stops(GAMES, 'missing or has the wrong score')
 
     def test_blank_team_feature(self):
         self.seed()
-        self.built[GAMES] = lambda s: games(s).assign(home_avg_points_offense=[None, 22.0])
+        self.built[GAMES] = lambda s: games(s).assign(home_avg_points_offense=[None, 21.0, 22.0])
         self.assert_stops(GAMES, 'home_avg_points_offense')
 
     def test_failed_check_keeps_the_old_file(self):
@@ -216,26 +232,128 @@ class RunnerTest(unittest.TestCase):
             runner.main(self.root)
         self.assertEqual(old, self.read_bytes(GAMES, 2026))
 
-    def test_finished_game_without_a_line_is_listed(self):
+    def test_repeat_run_recovers_whole_observations_and_missing_player_row(self):
         self.seed()
-        with mock.patch('builtins.print') as printed:
-            runner.main(self.root)
-        self.assertIn('NYJ at BUF', ' '.join(str(c) for c in printed.call_args_list))
+        self.built[FANTASY] = lambda s: fantasy(s).assign(ecr=[4, None], best=[3, None], scrape_date=[days_ago(11), None])
+        runner.main(self.root)
+        original = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
+
+        self.built[FANTASY] = lambda s: fantasy(s).assign(
+            projected_points=[10.0, 11.0], ecr=[7, None], scrape_date=[days_ago(12), None]
+        ).head(1)
+        runner.main(self.root)
+        refreshed = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
+        self.assertEqual(refreshed.loc[1, 'projected_points'], 10.0)
+        self.assertEqual(refreshed.loc[1, ['ecr', 'best', 'scrape_date']].tolist(), [4, 3, days_ago(11)])
+        pd.testing.assert_series_equal(refreshed.loc[2], original.loc[2], check_dtype=False)
+
+    def test_newer_eligible_ecr_keeps_its_optional_blank(self):
+        self.seed()
+        self.built[FANTASY] = lambda s: fantasy(s).assign(
+            ecr=[4, None], best=[3, None], scrape_date=[days_ago(12), None]
+        )
+        runner.main(self.root)
+        self.built[FANTASY] = lambda s: fantasy(s).assign(ecr=[7, None], scrape_date=[days_ago(11), None])
+        runner.main(self.root)
+        refreshed = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
+        self.assertEqual(refreshed.loc[1, 'ecr'], 7)
+        self.assertTrue(pd.isna(refreshed.loc[1, 'best']))
+        self.assertEqual(refreshed.loc[1, 'scrape_date'], days_ago(11))
+
+    def test_fantasy_recovery_respects_both_kickoffs(self):
+        self.seed()
+        runner.main(self.root)
+        previous = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
+        self.schedule = self.schedule.assign(gametime=['14:00', '11:00', '13:00'])
+        self.built[FANTASY] = lambda s: fantasy(s).assign(projected_points=[None, None])
+        runner.main(self.root)
+        refreshed = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
+        self.assertEqual(refreshed.loc[1, 'kickoff'], previous.loc[1, 'kickoff'] + pd.Timedelta(hours=1))
+        self.assertEqual(refreshed.loc[1, 'projection_observed_at'], previous.loc[1, 'projection_observed_at'])
+        self.assertEqual(refreshed.loc[1, 'projected_points'], 9.0)
+        self.assertTrue(pd.isna(refreshed.loc[2, 'projected_points']))
+
+    def test_fantasy_recovery_does_not_overwrite_a_changed_team(self):
+        self.seed()
+        runner.main(self.root)
+        self.built[FANTASY] = lambda s: fantasy(s).assign(team=['BUF', 'BUF'], projected_points=[None, 8.0])
+        runner.main(self.root)
+        refreshed = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
+        self.assertEqual(refreshed.loc[1, 'team'], 'BUF')
+        self.assertTrue(pd.isna(refreshed.loc[1, 'projected_points']))
+
+    def test_fantasy_recovery_does_not_duplicate_a_remapped_player(self):
+        self.seed()
+        runner.main(self.root)
+        self.built[FANTASY] = lambda s: fantasy(s).assign(espn_id=[3, 2], projected_points=[10.0, 8.0])
+        runner.main(self.root)
+        refreshed = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
+        self.assertEqual(set(refreshed.index), {2, 3})
+        self.assertEqual(refreshed.loc[3, 'projected_points'], 10.0)
+
+    def test_fantasy_recovery_carries_a_missing_projection_to_the_new_alias(self):
+        self.seed()
+        runner.main(self.root)
+        previous = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
+        self.built[FANTASY] = lambda s: fantasy(s).assign(espn_id=[3, 2], projected_points=[None, 8.0])
+        runner.main(self.root)
+        refreshed = pd.read_parquet(self.path(FANTASY, 2026)).set_index('espn_id')
+        self.assertEqual(set(refreshed.index), {2, 3})
+        self.assertEqual(refreshed.loc[3, 'projected_points'], 9.0)
+        self.assertEqual(refreshed.loc[3, 'projection_observed_at'], previous.loc[1, 'projection_observed_at'])
+
+    def test_fantasy_recovery_does_not_require_a_legacy_snapshot(self):
+        self.seed()
+        fantasy(2026).to_parquet(self.path(FANTASY, 2026))
+        self.built[FANTASY] = lambda s: fantasy(s).iloc[1:]
+        runner.main(self.root)
+        self.assertEqual(pd.read_parquet(self.path(FANTASY, 2026)).espn_id.tolist(), [2])
+
+    def test_finished_game_without_a_line_remains_on_schedule(self):
+        self.seed()
+        runner.main(self.root)
+        saved = pd.read_parquet(self.path(GAMES, 2026))
+        self.assertEqual(saved.home_team.tolist(), ['KC', 'BUF', 'SF'])
+
+    def test_pending_outcome_blocks_publication(self):
+        self.seed()
+        self.built[GAMES] = lambda s: games(s).assign(actual_away_team_win=[False, False, False])
+        self.assert_stops(GAMES, 'unplayed game has an outcome')
+
+    def test_wrong_permanent_game_id_blocks_publication(self):
+        self.seed()
+        self.built[GAMES] = lambda s: games(s).assign(edge_game_id=['other', 'tep-nfl-espn-12', 'tep-nfl-espn-13'])
+        self.assert_stops(GAMES, 'IDs differ from the schedule')
 
 
 class FantasyRowsTest(unittest.TestCase):
-    def build(self, merged):
-        component = SimpleNamespace(df=merged, db={'projections': fantasy(2026)})
-        with mock.patch.object(fantasy_football, 'PlayerFantasyComponent', lambda seasons: component):
-            return fantasy_football.make_fantasy_feature_store([2025, 2026])
+    def setUp(self):
+        # nflverse expresses an overseas kickoff in Eastern time.
+        self.schedule = schedule(gameday='2026-10-08', gametime=['20:15', '09:30', '13:00'])
+        self.reference = fantasy(2025)
+        self.rows = with_fantasy_timing(fantasy(2026), self.schedule)
 
-    def test_one_row_per_projection(self):
-        self.assertEqual(len(self.build(fantasy(2026))), 2)
+    def test_eligible_observations_are_published(self):
+        rows = self.rows.assign(ecr=[3, 7], scrape_date='2026-10-07')
+        check_fantasy(rows, self.reference, self.schedule)
 
-    def test_extra_or_lost_rows_stop_the_run(self):
-        for merged in (pd.concat([fantasy(2026), fantasy(2026).head(1)]), fantasy(2026).head(1)):
-            with self.assertRaisesRegex(ValueError, 'projection'):
-                self.build(merged)
+    def test_reject_unproven_pregame_values(self):
+        cases = {
+            'ESPN': self.rows.assign(projection_observed_at=self.rows.kickoff),
+            'Watson': self.rows.assign(projection_score=6.0, data_timestamp='2026-10-08T09:00:00+01:00'),
+            'ECR': self.rows.assign(ecr=1, scrape_date='2026-10-08'),
+        }
+        for source, rows in cases.items():
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, source):
+                check_fantasy(rows, self.reference, self.schedule)
+
+    def test_reject_kickoff_for_wrong_team(self):
+        with self.assertRaisesRegex(ValueError, 'scheduled team game'):
+            check_fantasy(self.rows.assign(team=['BUF', 'KC']), self.reference, self.schedule)
+
+    def test_reject_duplicate_gsis_for_different_provider_ids(self):
+        with self.assertRaisesRegex(ValueError, 'repeated GSIS'):
+            check_fantasy(self.rows.assign(player_id='00-1'), self.reference, self.schedule)
 
 
 if __name__ == '__main__':
