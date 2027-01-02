@@ -6,4 +6,4 @@ openpyxl==3.1.5
 beautifulsoup4==4.12.3
 rapidfuzz
 scikit-learn==1.4.0
-nfl-data-loader @ git+https://github.com/theedgepredictor/nfl-data-loader.git@b1a5c86790346e2d1232d130ed25c593410a36ac
+nfl-data-loader @ git+https://github.com/theedgepredictor/nfl-data-loader.git@c4cfe20f718b0df711b8cd5c2cccc29c617d0906
