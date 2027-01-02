@@ -9,7 +9,7 @@ from pathlib import Path
 import pandas as pd
 
 import matchup_snapshot as snapshot
-from nfl_data_loader.workflows.components.team_play_value import PARTS, build_team_play_value
+from nfl_data_loader.workflows.components.team_play_value import PARTS, SITUATION, build_team_play_value
 
 
 TABLE = "team_play_value.parquet"
@@ -54,6 +54,8 @@ def publish_play_value(*, schedule, plays, settings, baseline, season, week, as_
 
     model_strings = json.loads(baseline.read_text(encoding="utf-8"))
     models = {part: Booster(model_str=model_strings[part]) for part in PARTS}
+    if any(model.feature_name() != SITUATION for model in models.values()):
+        raise ValueError("Play Value baseline features must match the trained situation field order")
     games = pd.read_csv(schedule)
     teams = build_team_play_value(
         games, pd.read_parquet(plays), settings=parameters, models=models,
