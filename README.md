@@ -41,7 +41,7 @@ No environment variables are needed.
 
 The runner loads last season and this one, and writes only this one. It stops without writing when last season's file is missing or a check fails: blank or repeated keys, columns that differ from last season, a finished game missing or with the wrong score, or fantasy missing a finished week. With no finished game yet, it writes nothing. For finished games more than 2 days old, a team feature that was complete last season fails on any blank. A feature with gaps last season fails only if blank across all those games. In newer games, blanks in previously complete features are reported but allowed.
 
-The [dated matchup snapshot CLI](docs/matchup-snapshot.md) publishes team and observed player workload inputs alongside the scheduled feature stores.
+The [dated matchup snapshot CLI](docs/matchup-snapshot.md) publishes team and observed player workload inputs alongside the scheduled feature stores. The [dated team Elo CLI](docs/elo-snapshot.md) publishes a separate pregame winner baseline.
 
 ## Schedule
 

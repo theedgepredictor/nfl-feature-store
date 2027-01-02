@@ -41,7 +41,7 @@ def loader_revision(explicit):
     return explicit
 
 
-def validate_snapshot(schedule, teams, players, season, week, cutoff, reconstructed):
+def validate_schedule_sides(schedule, teams, season, week):
     slate = schedule.loc[schedule.game_type.eq("REG") & schedule.season.eq(season) & schedule.week.eq(week)]
     slate = team_id_repl(slate.copy())
     slate = slate.assign(edge_game_id=edge_game_ids(slate), kickoff=schedule_kickoff(slate))
@@ -64,6 +64,10 @@ def validate_snapshot(schedule, teams, players, season, week, cutoff, reconstruc
         or len(expected_sides.merge(actual_sides, on=comparisons, validate="one_to_one")) != len(expected_sides)
     ):
         raise ValueError("team rows must match both schedule sides exactly")
+
+
+def validate_snapshot(schedule, teams, players, season, week, cutoff, reconstructed):
+    validate_schedule_sides(schedule, teams, season, week)
     if (
         players[[*GAME_COLUMNS, "player_id", "history_games"]].isna().any().any()
         or players.duplicated(["edge_game_id", "player_id"]).any()
@@ -89,11 +93,11 @@ def validate_snapshot(schedule, teams, players, season, week, cutoff, reconstruc
         raise ValueError("player workload requires dated history")
 
 
-def verify_existing(path, recipe):
+def verify_existing(path, recipe, names=FILES):
     manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
-    if manifest["recipe"] != recipe or set(manifest["tables"]) != set(FILES):
+    if manifest["recipe"] != recipe or set(manifest["tables"]) != set(names):
         raise ValueError(f"existing snapshot manifest differs: {path}")
-    for name in FILES:
+    for name in names:
         if file_hash(path / name) != manifest["tables"][name]["sha256"]:
             raise ValueError(f"existing snapshot failed its checksum: {path / name}")
 
@@ -134,12 +138,16 @@ def publish_snapshot(*, schedule, plays, player_stats, season, week, as_of, outp
         raise ValueError("source files changed during snapshot construction")
     validate_snapshot(games, team_rows, player_rows, season, week, cutoff, reconstructed)
 
+    return write_snapshot(target, recipe, dict(zip(FILES, (team_rows, player_rows))))
+
+
+def write_snapshot(target, recipe, frames):
     target.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix=".matchup-", dir=target.parent) as tmp:
-        stage = Path(tmp) / snapshot_id
+    with TemporaryDirectory(prefix=".snapshot-", dir=target.parent) as tmp:
+        stage = Path(tmp) / target.name
         stage.mkdir()
         tables = {}
-        for name, frame in zip(FILES, (team_rows, player_rows)):
+        for name, frame in frames.items():
             artifact = stage / name
             frame.to_parquet(artifact, index=False)
             tables[name] = {"rows": len(frame), "sha256": file_hash(artifact)}
@@ -149,7 +157,7 @@ def publish_snapshot(*, schedule, plays, player_stats, season, week, as_of, outp
         except OSError:
             if not target.exists():
                 raise
-            verify_existing(target, recipe)
+            verify_existing(target, recipe, frames)
     return target
 
 
