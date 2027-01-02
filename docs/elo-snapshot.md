@@ -6,7 +6,7 @@ Run the standalone shadow job from this checkout with the pinned loader installe
 python elo_snapshot.py --schedule games.csv --seed seed.json --settings settings.json --season 2026 --week 16 --as-of 2026-12-24T19:00:00-05:00 --output-root shadow
 ~~~
 
-Use the nflverse schedule CSV with scores and `location`. The offset-bearing cutoff must be strictly before the slate's first kickoff. Captured mode requires a `final_available_at` column with offset-bearing timestamps for known finals. A final contributes only when its kickoff and its availability both precede the cutoff. A missing timestamp excludes the final in captured mode.
+Use the nflverse schedule CSV with scores and `location`. The offset-bearing cutoff must be strictly before the slate's first kickoff. Captured mode requires a `final_available_at` column with offset-bearing timestamps for known finals. A final contributes only when its kickoff and its availability both precede the cutoff. A missing timestamp excludes the final in captured mode. When supplying a corrected score, use the time that corrected score became available.
 
 Use `--reconstructed` to substitute next Eastern midnight for missing final timestamps. The rows and manifest identify reconstruction. This proxy cannot establish when a score or later correction actually reached the source.
 
